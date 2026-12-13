@@ -1,0 +1,352 @@
+diff --git a/README.txt b/README.txt
+index 0e20341..755cb1b 100644
+--- a/README.txt
++++ b/README.txt
+@@ -1,12 +1,17 @@
+-DIRT TOWN MORE PLAYERS v2.1.0 - by PSYCHOdk1, based on the original by PSYCHO
+-===========================================================================
++DIRT TOWN MORE PLAYERS v2.1.1 (December 13 fix)
++===============================================
++Based on v2.1.0 by PSYCHOdk1, which is based on the original by PSYCHO.
++This copy was updated (not by them) so it works with the December 13 2026
++Dirt Town update. It is not an official PSYCHOdk1 release.
+ 
+-Lets you host Dirt Town with up to 8 players instead of 4.
++Lets you play Dirt Town with up to 8 players instead of 4.
+ Unofficial: not made by or affiliated with the Dirt Town developers.
+ 
+-Only the person HOSTING needs this. People joining don't need anything.
++EVERYONE needs this running for 5-8 players: the host AND every friend who
++joins. Since the December 10 update, Dirt Town also checks the 4-player limit
++on the joining side and turns players 5-8 away without it.
+ 
+-Source code, and how to check this download was built from it:
++Source code of v2.1.0 it is based on:
+ https://github.com/PSYCHOdk1/DirtTownMorePlayers
+ 
+ 
+@@ -22,7 +27,8 @@ HOW TO USE
+ 1. Close the old DirtTownMorePlayers.exe if it's still open.
+ 2. Double-click DirtTownMorePlayers.exe. Nothing to install.
+ 3. Leave the app open (minimised is fine).
+-4. Start Dirt Town and host a game like normal. Friends join like normal.
++4. Start Dirt Town and host or join a game like normal. Friends who join
++   do the same steps on their PC.
+ 
+ Pick how many players (4 to 8) with the buttons in the app. Your choice is
+ remembered.
+@@ -40,8 +46,10 @@ file or build it yourself from the source code.
+ 
+ 
+ WHAT IT DOES
+-While it's open, it changes three numbers in the running dirttown.exe (the
+-player limit, and the number shown in two "session is full" messages).
++While it's open, it changes single numbers in the running dirttown.exe: the
++host's player limit, the joining side's two limit checks (the host's welcome
++and the player roster), and the numbers shown in the matching log and
++"session is full" messages. Seven bytes in all.
+ It does not change files, need administrator rights, or touch any other
+ program.
+ 
+@@ -52,7 +60,8 @@ It never downloads or installs anything by itself.
+ 
+ GAME UPDATES
+ It finds the code to change by searching, not by fixed addresses, so it works
+-with Dirt Town 0.1.0 and the December 2026 update and should keep working
++with Dirt Town 0.1.0, the December 2026 updates (including December 13) and
++should keep working
+ through small updates. If an update changes things too much, it says
+ "Dirt Town was updated" and leaves the game alone.
+ 
+diff --git a/src/GamePatch.cs b/src/GamePatch.cs
+index e0bbd03..e5ec57c 100644
+--- a/src/GamePatch.cs
++++ b/src/GamePatch.cs
+@@ -102,6 +102,8 @@ namespace DirtTownMorePlayers
+             }
+             int players = vals[0] - s[0].Bias;
+             if (players < 1 || players > 127) return null;
++            for (int i = 1; i < s.Length; i++)
++                if (vals[i] - s[i].Bias != players) return null;   // every site must hold the same count
+             return vals;
+         }
+ 
+@@ -116,6 +118,11 @@ namespace DirtTownMorePlayers
+             catch (Exception e) { how = "search failed: " + e.Message; return null; }
+         }
+ 
++        // The joining side's checks (added in the December 10 2026 update). Optional: older builds
++        // don't have these messages. When a message is there, its sites must be found, or nothing is patched.
++        const string WelcomeLog = "net: the host's welcome gives player %u, and a session holds %d: its game is modified";
++        const string RosterLog = "net: the host's roster names player %u, and a session holds %d: its game is modified";
++
+         static Site[] Locate(Func<long, int, byte[]> read)
+         {
+             var secs = Sections(read);
+@@ -127,54 +134,169 @@ namespace DirtTownMorePlayers
+             var rdata = ReadChunked(read, rdataSec.Rva, rdataSec.Size);
+             if (text == null || rdata == null) return null;
+ 
+-            // 1. every place the refusal message starts (must begin a string: previous byte is 0)
+-            var key = Encoding.ASCII.GetBytes(RefusalLog);
+-            var strRvas = new HashSet<long>();
+-            for (int at = IndexOf(rdata, key, 0); at >= 0; at = IndexOf(rdata, key, at + 1))
+-                if (at == 0 || rdata[at - 1] == 0) strRvas.Add(rdataSec.Rva + at);
+-            if (strRvas.Count == 0) return null;
+-
+-            // 2. log site: BA xx 00 00 00 | 48 8D 0D rel32 -> the message
+-            int log = -1;
+-            for (int i = 0; i + 12 <= text.Length; i++)
++            var sites = new List<Site>();
++
++            // ---- host side: a joiner is turned away when the session is full ----
++            // 1. log site: BA xx 00 00 00 | 48 8D 0D rel32 -> the message
++            int log = UniqueLeaRef(text, textSec.Rva, StringRvas(rdata, rdataSec.Rva, RefusalLog), 0x0D);
++            if (log < 0 || log < 5) return null;
++            log -= 5;
++            if (text[log] != 0xBA || text[log + 2] != 0 || text[log + 3] != 0 || text[log + 4] != 0) return null;
++
++            // 2. cap site: the only conditional jump into the log site.
++            //    Up to the December 10 build:   cmp reg, N-1 ; jg  <log>
++            //    December 13 build:             cmp reg, N-1 ; jle <ok> ; test r8, r8 ; jne <log>
++            int jcc = UniqueJcc32To(text, log);
++            if (jcc < 0) return null;
++            int cmpEnd;
++            if (text[jcc + 1] == 0x8F) cmpEnd = jcc;                         // jg
++            else if (text[jcc + 1] == 0x85)                                   // jne, after test r8, r8
+             {
+-                if (text[i] != 0xBA || text[i + 2] != 0 || text[i + 3] != 0 || text[i + 4] != 0) continue;
+-                if (text[i + 5] != 0x48 || text[i + 6] != 0x8D || text[i + 7] != 0x0D) continue;
+-                long target = textSec.Rva + i + 12 + BitConverter.ToInt32(text, i + 8);
+-                if (!strRvas.Contains(target)) continue;
+-                if (log >= 0) return null;   // more than one: don't guess
+-                log = i;
++                int test = IsTestSelf(text, jcc - 3, 3) ? jcc - 3 : IsTestSelf(text, jcc - 2, 2) ? jcc - 2 : -1;
++                if (test < 2) return null;
++                if (text[test - 2] != 0x7E || test + (sbyte)text[test - 1] != jcc + 6) return null;   // jle just past the jne
++                cmpEnd = test - 2;
+             }
+-            if (log < 0) return null;
+-
+-            // 3. text site, just after it: C7 4x 08 FF FF FF FF | ... | BA xx 00 00 00
+-            //    Up to the December 7 2026 build the mov edx comes right after the C7.
+-            //    The December 8 staging build puts other code between them, so allow a
+-            //    small gap, but then the number must equal the log site's (so it's the same count).
++            else return null;
++            int cmp = CmpImm8Before(text, cmpEnd);
++            if (cmp < 0) return null;
++            sites.Add(MakeSite("cap", textSec.Rva, text, cmp, cmpEnd - cmp, cmpEnd - 1 - cmp, -1));
++            sites.Add(MakeSite("log", textSec.Rva, text, log, 12, 1, 0));
++
++            // 3. text site: the number sent to the turned-away joiner.
++            //    Up to December 10: C7 4x 08 FF FF FF FF (| gap) | BA N 00 00 00, just after the log site.
++            //    December 13: the log call, then BA N 00 00 00 within a few instructions.
+             int msg, movEdx;
+             var found = FindText(text, log, 0, -1, out msg, out movEdx);
+             if (found == null) found = FindText(text, log, 16, text[log + 1], out msg, out movEdx);
+-            if (found != true) return null;   // none, or more than one: don't guess
++            if (found == true)
++                sites.Add(MakeSite("text", textSec.Rva, text, msg, movEdx + 5 - msg, movEdx + 1 - msg, 0));
++            else if (found == null)
++            {
++                int after = FindAfterLogCall(text, log + 12, text[log + 1]);
++                if (after < 0) return null;
++                sites.Add(MakeSite("text", textSec.Rva, text, after, 5, 1, 0));
++            }
++            else return null;
+ 
+-            // 4. cap site: the only jg (0F 8F rel32) into the log site, right after cmp reg, imm8
+-            int jg = -1;
+-            for (int k = 4; k + 6 <= text.Length; k++)
++            // ---- joining side (December 10 update onwards) ----
++            // welcome: lea eax, [reg-1] ; cmp eax, N-2 ; ja <log> ... <log>: mov r8d, N ; ... ; lea rcx, [msg]
++            var welcome = StringRvas(rdata, rdataSec.Rva, WelcomeLog);
++            if (welcome.Count > 0)
+             {
+-                if (text[k] != 0x0F || text[k + 1] != 0x8F) continue;
+-                if (k + 6 + BitConverter.ToInt32(text, k + 2) != log) continue;
+-                if (jg >= 0) return null;
+-                jg = k;
++                int wlog = R8LogBefore(text, UniqueLeaRef(text, textSec.Rva, welcome, 0x0D));
++                if (wlog < 0) return null;
++                int wja = UniqueJcc32To(text, wlog);
++                if (wja < 0 || text[wja + 1] != 0x87) return null;            // ja
++                int wcmp = CmpImm8Before(text, wja);
++                if (wcmp < 4 || text[wcmp - 1] != 0xFF || text[wcmp - 3] != 0x8D) return null;   // lea r32, [reg-1]
++                sites.Add(MakeSite("welcome_cap", textSec.Rva, text, wcmp, wja - wcmp, wja - 1 - wcmp, -2));
++                sites.Add(MakeSite("welcome_log", textSec.Rva, text, wlog, 6, 2, 0));
+             }
+-            if (jg < 0) return null;
+-            if (text[jg - 3] != 0x83 || (text[jg - 2] & 0xF8) != 0xF8) return null;   // cmp r32, imm8
+-            int cmp = text[jg - 4] == 0x41 ? jg - 4 : jg - 3;                         // optional REX.B
+ 
+-            return new[]
++            // roster: cmp reg, N-1 ; jbe <past the log> ; mov r8d, N ; ... ; lea rcx, [msg] ; call
++            var roster = StringRvas(rdata, rdataSec.Rva, RosterLog);
++            if (roster.Count > 0)
+             {
+-                MakeSite("cap",  textSec.Rva, text, cmp, jg + 6 - cmp, jg - 1 - cmp, -1),
+-                MakeSite("log",  textSec.Rva, text, log, 12, 1, 0),
+-                MakeSite("text", textSec.Rva, text, msg, movEdx + 5 - msg, movEdx + 1 - msg, 0),
+-            };
++                int lea = UniqueLeaRef(text, textSec.Rva, roster, 0x0D);
++                int rlog = R8LogBefore(text, lea);
++                if (rlog < 5 || text[rlog - 2] != 0x76) return null;           // jbe rel8
++                int skipTo = rlog + (sbyte)text[rlog - 1];
++                if (skipTo <= lea || skipTo > lea + 7 + 5 + 8) return null;    // jumps over the log call
++                int rcmp = CmpImm8Before(text, rlog - 2);
++                if (rcmp < 0) return null;
++                sites.Add(MakeSite("roster_cap", textSec.Rva, text, rcmp, rlog - 2 - rcmp, rlog - 3 - rcmp, -1));
++                sites.Add(MakeSite("roster_log", textSec.Rva, text, rlog, 6, 2, 0));
++            }
++
++            return sites.ToArray();
++        }
++
++        /// Where each copy of the message starts in .rdata (must begin a string: previous byte is 0).
++        static HashSet<long> StringRvas(byte[] rdata, long rdataRva, string message)
++        {
++            var key = Encoding.ASCII.GetBytes(message);
++            var set = new HashSet<long>();
++            for (int at = IndexOf(rdata, key, 0); at >= 0; at = IndexOf(rdata, key, at + 1))
++                if (at == 0 || rdata[at - 1] == 0) set.Add(rdataRva + at);
++            return set;
++        }
++
++        /// The only 48 8D modrm rel32 (lea r64, [rip+x]) that loads one of the targets, or -1.
++        static int UniqueLeaRef(byte[] text, long textRva, HashSet<long> targets, byte modrm)
++        {
++            if (targets.Count == 0) return -1;
++            int found = -1;
++            for (int i = 0; i + 7 <= text.Length; i++)
++            {
++                if (text[i] != 0x48 || text[i + 1] != 0x8D || text[i + 2] != modrm) continue;
++                if (!targets.Contains(textRva + i + 7 + BitConverter.ToInt32(text, i + 3))) continue;
++                if (found >= 0) return -1;   // more than one: don't guess
++                found = i;
++            }
++            return found;
++        }
++
++        /// The only 0F 8x rel32 (jcc) whose target is the given offset, or -1.
++        static int UniqueJcc32To(byte[] text, int target)
++        {
++            int found = -1;
++            for (int k = 0; k + 6 <= text.Length; k++)
++            {
++                if (text[k] != 0x0F || (text[k + 1] & 0xF0) != 0x80) continue;
++                if (k + 6 + BitConverter.ToInt32(text, k + 2) != target) continue;
++                if (found >= 0) return -1;
++                found = k;
++            }
++            return found;
++        }
++
++        /// cmp r32, imm8 (83 F8+r ib, optional REX.B 41) ending at 'end', or -1.
++        static int CmpImm8Before(byte[] text, int end)
++        {
++            if (end < 4 || text[end - 3] != 0x83 || (text[end - 2] & 0xF8) != 0xF8) return -1;
++            return text[end - 4] == 0x41 ? end - 4 : end - 3;
++        }
++
++        /// test r8, r8 (84 /r, both operands the same register) occupying exactly 'len' bytes at 'at':
++        /// 2 bytes without a REX prefix, 3 with one (40-4F).
++        static bool IsTestSelf(byte[] text, int at, int len)
++        {
++            if (at < 0) return false;
++            int p = at;
++            if (len == 3) { if (text[p] < 0x40 || text[p] > 0x4F) return false; p++; }
++            else if (len != 2) return false;
++            if (text[p] != 0x84) return false;
++            int m = text[p + 1];
++            return (m & 0xC0) == 0xC0 && ((m >> 3) & 7) == (m & 7);
++        }
++
++        /// mov r8d, N (41 B8 N 00 00 00) within 12 bytes before a lea, or -1.
++        static int R8LogBefore(byte[] text, int lea)
++        {
++            if (lea < 12) return -1;
++            int found = -1;
++            for (int k = lea - 12; k <= lea - 6; k++)
++            {
++                if (text[k] != 0x41 || text[k + 1] != 0xB8 || text[k + 3] != 0 || text[k + 4] != 0 || text[k + 5] != 0) continue;
++                if (found >= 0) return -1;
++                found = k;
++            }
++            return found;
++        }
++
++        /// After the log site's lea: the call (E8 rel32) that prints it, then within 24 bytes the
++        /// first mov edx, N (BA N 00 00 00) with the same N. Returns the BA's offset, or -1.
++        static int FindAfterLogCall(byte[] text, int afterLea, int n)
++        {
++            int call = -1;
++            for (int j = afterLea; j < afterLea + 24 && j + 5 <= text.Length; j++)
++                if (text[j] == 0xE8) { call = j; break; }
++            if (call < 0) return -1;
++            for (int k = call + 5; k < call + 5 + 24 && k + 5 <= text.Length; k++)
++                if (text[k] == 0xBA && text[k + 1] == n && text[k + 2] == 0 && text[k + 3] == 0 && text[k + 4] == 0)
++                    return k;
++            return -1;
+         }
+ 
+         /// Looks for C7 4x 08 FF FF FF FF (mov dword [reg+8], -1) within 96 bytes after the log site,
+diff --git a/src/Program.cs b/src/Program.cs
+index 2719b80..d089d08 100644
+--- a/src/Program.cs
++++ b/src/Program.cs
+@@ -8,12 +8,12 @@ using System.Windows.Forms;
+ 
+ [assembly: AssemblyTitle("Dirt Town More Players")]
+ [assembly: AssemblyProduct("Dirt Town More Players")]
+-[assembly: AssemblyDescription("Unofficial mod: lets you host Dirt Town with up to 8 players. Source: github.com/PSYCHOdk1/DirtTownMorePlayers")]
++[assembly: AssemblyDescription("Unofficial mod: lets you play Dirt Town with up to 8 players. Based on github.com/PSYCHOdk1/DirtTownMorePlayers v2.1.0, updated for the December 13 2026 game update.")]
+ [assembly: AssemblyCompany("PSYCHOdk1")]
+ [assembly: AssemblyCopyright("Copyright (c) 2026 PSYCHOdk1. MIT License. Based on the original mod by PSYCHO.")]
+ [assembly: AssemblyVersion("2.0.0.0")]
+-[assembly: AssemblyFileVersion("2.1.0.0")]
+-[assembly: AssemblyInformationalVersion("2.1.0")]
++[assembly: AssemblyFileVersion("2.1.1.0")]
++[assembly: AssemblyInformationalVersion("2.1.1")]
+ 
+ namespace DirtTownMorePlayers
+ {
+@@ -63,7 +63,7 @@ namespace DirtTownMorePlayers
+ 
+             var title = new Label { Text = "Dirt Town More Players", Font = new Font("Segoe UI Semibold", 15f),
+                                     ForeColor = Theme.Text, AutoSize = true, Location = new Point(20, 16) };
+-            var by = new Label { Text = "v" + UpdateCheck.Show(UpdateCheck.Current) + " by PSYCHOdk1  ·  original by PSYCHO  ·  unofficial",
++            var by = new Label { Text = "v" + UpdateCheck.Show(UpdateCheck.Current) + " (Dec 13 fix)  ·  PSYCHOdk1  ·  original by PSYCHO",
+                                  ForeColor = Theme.Muted,
+                                  AutoSize = true, Location = new Point(22, 48) };
+ 
+@@ -74,7 +74,7 @@ namespace DirtTownMorePlayers
+             sub.AutoSize = true; sub.Location = new Point(16, 88); sub.ForeColor = Theme.Muted;
+             card.Controls.AddRange(new Control[] { dot, status, big, sub });
+ 
+-            var pickLabel = new Label { Text = "Players allowed when you host", AutoSize = true,
++            var pickLabel = new Label { Text = "Players allowed in the session", AutoSize = true,
+                                         Location = new Point(20, 212), ForeColor = Theme.Text };
+             for (int i = 0; i < pickButtons.Length; i++)
+             {
+@@ -91,8 +91,9 @@ namespace DirtTownMorePlayers
+             lastAction.AutoSize = false; lastAction.Location = new Point(20, 284); lastAction.Size = new Size(400, 22);
+             lastAction.ForeColor = Theme.Muted;
+             hint.AutoSize = false; hint.Location = new Point(20, 310); hint.Size = new Size(400, 110); hint.ForeColor = Theme.Muted;
+-            hint.Text = "Only the host needs this: friends join with the normal game. Keep this window open while you " +
+-                        "host (minimised is fine). It changes the running game, not its files, so Dirt Town is back to " +
++            hint.Text = "Everyone needs this running for 5-8 players: the host and every friend who joins (since the " +
++                        "December 10 update the game checks the limit on both sides). Keep this window open while you " +
++                        "play (minimised is fine). It changes the running game, not its files, so Dirt Town is back to " +
+                         "4 players whenever it starts without this app. 8 is the most the game's networking can keep track of.";
+ 
+             // Shown only when GitHub has a newer version. Opens the Releases page in the browser;
+@@ -171,7 +172,7 @@ namespace DirtTownMorePlayers
+                 case PatchState.Ready:
+                     SetStatus(Theme.Good, string.Format("Connected to Dirt Town (PID {0})", game.Pid));
+                     SetText(big, string.Format("{0} players", game.CurrentMax));
+-                    SetText(sub, game.CurrentMax != GamePatch.Normal ? "can be in a game you host" : "the normal limit is on");
++                    SetText(sub, game.CurrentMax != GamePatch.Normal ? "can be in the session" : "the normal limit is on");
+                     break;
+                 case PatchState.NotRunning:
+                     SetStatus(Theme.Muted, "Waiting for Dirt Town to start");
